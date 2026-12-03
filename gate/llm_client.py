@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass
 from typing import Any, Dict
+from urllib.parse import urlparse
 
 import httpx
 
@@ -58,11 +60,39 @@ class AnalysisResult:
 
 
 def _strip_code_fences(raw: str) -> str:
-    text = raw.strip()
+    """Strip <think>...</think> blocks and markdown code fences from LLM output."""
+    text = re.sub(r"<think>.*?</think>", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
+    if text.startswith("{"):
+        return text
+    fence_match = re.search(r"```(?:json|python)?\s*([\s\S]*?)\s*```", text, flags=re.IGNORECASE)
+    if fence_match:
+        return fence_match.group(1).strip()
     if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"^```(?:json|python)?\s*", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\s*```$", "", text)
     return text.strip()
+
+
+def _extract_provider_host(base_url: str) -> str:
+    """Extract host[:port] from LLM_BASE_URL for display in gate_report.md."""
+    cleaned = base_url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.netloc:
+        return parsed.netloc
+    if parsed.path:
+        return parsed.path.split("/")[0]
+    return cleaned
+
+
+def _is_groq_endpoint(base_url: str) -> bool:
+    hostname = (urlparse(base_url.strip()).hostname or "").lower()
+    return hostname == "api.groq.com" or hostname.endswith(".groq.com")
+
+
+def format_model_provider(model: str, base_url: str) -> str:
+    """Format model and endpoint host for PR comment reporting."""
+    host = _extract_provider_host(base_url)
+    return f"{model} ({host})" if host else model
 
 
 def _substitute_path_params(route_path: str, invoice_id: int = 1042) -> str:
@@ -164,23 +194,38 @@ def _offline_fallback_analysis(route: RouteSlice) -> AnalysisResult:
 def analyze_route(
     route: RouteSlice,
     offline_fallback: bool = False,
-    timeout_seconds: float = 30.0,
+    timeout_seconds: float = 60.0,
 ) -> AnalysisResult:
     """Analyze an extracted FastAPI route slice via an OpenAI-compatible API or offline fallback."""
     if offline_fallback:
         return _offline_fallback_analysis(route)
 
-    base_url = os.environ.get("LLM_BASE_URL", "").rstrip("/")
-    api_key = os.environ.get("LLM_API_KEY", "")
-    model = os.environ.get("LLM_MODEL", "")
+    base_url = os.environ.get("LLM_BASE_URL", "").strip().rstrip("/")
+    api_key = os.environ.get("LLM_API_KEY", "").strip()
+    model = os.environ.get("LLM_MODEL", "").strip()
 
     if not base_url or not api_key or not model:
-        raise ValueError(
-            "Missing LLM configuration. Set LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL "
-            "or run with --offline-fallback."
+        missing = [
+            name
+            for name, val in (
+                ("LLM_BASE_URL", base_url),
+                ("LLM_API_KEY", api_key),
+                ("LLM_MODEL", model),
+            )
+            if not val
+        ]
+        msg = (
+            f"[gate.llm_client] Missing LLM configuration ({', '.join(missing)}). "
+            "Set LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL or pass --offline-fallback."
         )
+        print(msg, file=sys.stderr)
+        raise ValueError(msg)
 
-    endpoint = f"{base_url}/chat/completions"
+    endpoint = (
+        base_url
+        if base_url.endswith("/chat/completions")
+        else f"{base_url}/chat/completions"
+    )
     user_prompt = (
         f"Route file: {route.file_path} (lines {route.start_line}-{route.end_line})\n"
         f"Endpoint: {route.http_method} {route.route_path}\n\n"
@@ -197,33 +242,85 @@ def analyze_route(
             {"role": "user", "content": user_prompt},
         ],
     }
+    if _is_groq_endpoint(base_url):
+        payload["reasoning_format"] = "hidden"
 
-    with httpx.Client(timeout=timeout_seconds) as client:
-        resp = client.post(
-            endpoint,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
+    try:
+        with httpx.Client(timeout=timeout_seconds) as client:
+            resp = client.post(
+                endpoint,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPStatusError as exc:
+        msg = (
+            f"[gate.llm_client] HTTP {exc.response.status_code} from {endpoint} "
+            f"(model={model}): {exc.response.text}"
         )
-        resp.raise_for_status()
-        data = resp.json()
+        print(msg, file=sys.stderr)
+        raise RuntimeError(msg) from exc
+    except httpx.HTTPError as exc:
+        msg = f"[gate.llm_client] Request error calling {endpoint} (model={model}): {exc}"
+        print(msg, file=sys.stderr)
+        raise RuntimeError(msg) from exc
+    except ValueError as exc:
+        msg = f"[gate.llm_client] Non-JSON HTTP response from {endpoint} (model={model}): {exc}"
+        print(msg, file=sys.stderr)
+        raise RuntimeError(msg) from exc
 
-    raw_content = data["choices"][0]["message"]["content"]
-    parsed = json.loads(_strip_code_fences(raw_content))
-    req = parsed["exploit_request"]
+    try:
+        raw_content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        msg = (
+            f"[gate.llm_client] Unexpected response structure from {endpoint} "
+            f"(model={model}): {data!r}"
+        )
+        print(msg, file=sys.stderr)
+        raise ValueError(msg) from exc
 
-    return AnalysisResult(
-        vulnerability_hypothesis=str(parsed["vulnerability_hypothesis"]),
-        exploit_request=ExploitRequest(
-            method=str(req["method"]).upper(),
-            path=str(req["path"]),
-            attacker_token=str(req["attacker_token"]),
-            victim_id=str(req["victim_id"]),
-        ),
-        expected_safe_status=int(parsed.get("expected_safe_status", 403)),
-        patched_function_code=str(parsed["patched_function_code"]),
-        explanation=str(parsed["explanation"]),
-        model_provider=f"{model} ({base_url})",
-    )
+    if not isinstance(raw_content, str) or not raw_content.strip():
+        msg = (
+            f"[gate.llm_client] Empty message content from {endpoint} "
+            f"(model={model}): {data!r}"
+        )
+        print(msg, file=sys.stderr)
+        raise ValueError(msg)
+
+    try:
+        cleaned = _strip_code_fences(raw_content)
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            first_brace = cleaned.find("{")
+            last_brace = cleaned.rfind("}")
+            if first_brace != -1 and last_brace > first_brace:
+                parsed = json.loads(cleaned[first_brace : last_brace + 1])
+            else:
+                raise
+        req = parsed["exploit_request"]
+        patched_code = _strip_code_fences(str(parsed["patched_function_code"]))
+        return AnalysisResult(
+            vulnerability_hypothesis=str(parsed["vulnerability_hypothesis"]),
+            exploit_request=ExploitRequest(
+                method=str(req["method"]).upper(),
+                path=str(req["path"]),
+                attacker_token=str(req["attacker_token"]),
+                victim_id=str(req["victim_id"]),
+            ),
+            expected_safe_status=int(parsed.get("expected_safe_status", 403)),
+            patched_function_code=patched_code,
+            explanation=str(parsed["explanation"]),
+            model_provider=format_model_provider(model=model, base_url=base_url),
+        )
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        msg = (
+            f"[gate.llm_client] Failed to parse LLM JSON output from {endpoint} "
+            f"(model={model}): {exc}\nRaw content:\n{raw_content}"
+        )
+        print(msg, file=sys.stderr)
+        raise ValueError(msg) from exc
