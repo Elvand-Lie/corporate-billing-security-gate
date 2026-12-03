@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from gate.ast_scanner import RouteSlice, scan_repository
-from gate.llm_client import AnalysisResult, analyze_route
+from gate.llm_client import AnalysisResult, analyze_route, format_model_provider
 from gate.sandbox_runner import SandboxVerificationResult, verify_route_in_sandbox
 
 SKIPPED_PATHS = {"/health", "/api/me"}
@@ -71,7 +72,7 @@ def _render_report(
 
     for item in confirmed:
         endpoint = f"`{item.route.http_method} {item.route.route_path}`"
-        vuln = item.analysis.vulnerability_hypothesis
+        vuln = item.analysis.vulnerability_hypothesis.replace("|", "\\|")
         live_res = f"HTTP {item.verification.exploit_status_code} — User B read User A's NIK/Invoice"
         atk_code = item.verification.patched_attacker_status_code
         legit_code = item.verification.patched_legit_status_code
@@ -131,7 +132,16 @@ def run_security_gate(
     candidate_routes = [r for r in routes if r.route_path not in SKIPPED_PATHS]
 
     findings: List[RouteFinding] = []
-    provider = "offline-fallback (deterministic)" if offline_fallback else "configured-llm"
+    if offline_fallback:
+        provider = "offline-fallback (deterministic)"
+    else:
+        env_model = os.environ.get("LLM_MODEL", "").strip()
+        env_base = os.environ.get("LLM_BASE_URL", "").strip()
+        provider = (
+            format_model_provider(model=env_model, base_url=env_base)
+            if env_model and env_base
+            else "configured-llm"
+        )
 
     for route in candidate_routes:
         analysis = analyze_route(route, offline_fallback=offline_fallback)
