@@ -41,8 +41,6 @@ def download_invoice(
     invoice = INVOICES_BY_ID.get(invoice_id)
     if invoice is None:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    is_owner = invoice.owner_id == current_user.id
-    is_same_tenant = getattr(invoice, "tenant_id", None) == getattr(current_user, "tenant_id", None)
-    if not (is_owner or is_same_tenant):
+    if invoice.owner_id != current_user.id:
         raise HTTPException(status_code=403, detail="Forbidden")
     return invoice
