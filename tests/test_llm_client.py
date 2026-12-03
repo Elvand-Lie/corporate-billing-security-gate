@@ -86,6 +86,7 @@ def test_groq_payload_strips_think_tags_and_formats_provider(monkeypatch: pytest
 
     assert captured["url"] == "https://api.groq.com/openai/v1/chat/completions"
     assert captured["payload"]["reasoning_format"] == "hidden"
+    assert captured["payload"]["max_tokens"] == 650
     assert captured["payload"]["response_format"] == {"type": "json_object"}
     assert result.model_provider == "qwen/qwen3.8-27b (api.groq.com)"
     assert result.exploit_request.path == "/api/invoices/1042"
@@ -122,3 +123,21 @@ def test_live_parse_error_logs_and_raises_without_fallback(
 
     err = capsys.readouterr().err
     assert "not valid json" in err
+
+
+def test_groq_retries_429_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(429, headers={"retry-after": "1"}, json={"error": {"message": "rate limit"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": _valid_llm_json()}}]})
+
+    _configure_mock_groq(monkeypatch, handler)
+    monkeypatch.setattr("gate.llm_client.time.sleep", lambda _: None)
+
+    result = analyze_route(_sample_route())
+
+    assert attempts["count"] == 2
+    assert result.model_provider == "qwen/qwen3.8-27b (api.groq.com)"

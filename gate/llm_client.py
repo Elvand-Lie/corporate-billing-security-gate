@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass
 from typing import Any, Dict
 from urllib.parse import urlparse
@@ -191,6 +192,64 @@ def _offline_fallback_analysis(route: RouteSlice) -> AnalysisResult:
     )
 
 
+def _retry_delay_seconds(response: httpx.Response, attempt: int) -> float:
+    retry_after = response.headers.get("retry-after", "").strip()
+    try:
+        delay = float(retry_after)
+    except ValueError:
+        delay = 5.0 * (attempt + 1)
+    return max(1.0, min(delay, 65.0))
+
+
+def _post_chat_completion(
+    endpoint: str,
+    api_key: str,
+    model: str,
+    payload: Dict[str, Any],
+    timeout_seconds: float,
+    max_retries: int = 2,
+) -> Dict[str, Any]:
+    """Post a chat completion request with bounded 429 retry and loud error logging."""
+    for attempt in range(max_retries + 1):
+        try:
+            with httpx.Client(timeout=timeout_seconds) as client:
+                resp = client.post(
+                    endpoint,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+                if resp.status_code == 429 and attempt < max_retries:
+                    delay = _retry_delay_seconds(resp, attempt)
+                    print(
+                        f"[gate.llm_client] HTTP 429 from {endpoint} (model={model}); "
+                        f"retrying in {delay:.1f}s (attempt {attempt + 1}/{max_retries}).",
+                        file=sys.stderr,
+                    )
+                    time.sleep(delay)
+                    continue
+                resp.raise_for_status()
+                return resp.json()
+        except httpx.HTTPStatusError as exc:
+            msg = (
+                f"[gate.llm_client] HTTP {exc.response.status_code} from {endpoint} "
+                f"(model={model}): {exc.response.text}"
+            )
+            print(msg, file=sys.stderr)
+            raise RuntimeError(msg) from exc
+        except httpx.HTTPError as exc:
+            msg = f"[gate.llm_client] Request error calling {endpoint} (model={model}): {exc}"
+            print(msg, file=sys.stderr)
+            raise RuntimeError(msg) from exc
+        except ValueError as exc:
+            msg = f"[gate.llm_client] Non-JSON HTTP response from {endpoint} (model={model}): {exc}"
+            print(msg, file=sys.stderr)
+            raise RuntimeError(msg) from exc
+    raise RuntimeError(f"[gate.llm_client] Exhausted retries calling {endpoint} (model={model}).")
+
+
 def analyze_route(
     route: RouteSlice,
     offline_fallback: bool = False,
@@ -244,34 +303,16 @@ def analyze_route(
     }
     if _is_groq_endpoint(base_url):
         payload["reasoning_format"] = "hidden"
+        # Stay within Groq's 1000 OTPM free-tier reservation while leaving >2x headroom for JSON output.
+        payload["max_tokens"] = int(os.environ.get("LLM_MAX_TOKENS", "650"))
 
-    try:
-        with httpx.Client(timeout=timeout_seconds) as client:
-            resp = client.post(
-                endpoint,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-    except httpx.HTTPStatusError as exc:
-        msg = (
-            f"[gate.llm_client] HTTP {exc.response.status_code} from {endpoint} "
-            f"(model={model}): {exc.response.text}"
-        )
-        print(msg, file=sys.stderr)
-        raise RuntimeError(msg) from exc
-    except httpx.HTTPError as exc:
-        msg = f"[gate.llm_client] Request error calling {endpoint} (model={model}): {exc}"
-        print(msg, file=sys.stderr)
-        raise RuntimeError(msg) from exc
-    except ValueError as exc:
-        msg = f"[gate.llm_client] Non-JSON HTTP response from {endpoint} (model={model}): {exc}"
-        print(msg, file=sys.stderr)
-        raise RuntimeError(msg) from exc
+    data = _post_chat_completion(
+        endpoint=endpoint,
+        api_key=api_key,
+        model=model,
+        payload=payload,
+        timeout_seconds=timeout_seconds,
+    )
 
     try:
         raw_content = data["choices"][0]["message"]["content"]
